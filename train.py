@@ -1016,6 +1016,9 @@ def main():
 
 
         for step, batch in enumerate(active_dataloader):
+            
+
+            
 
             # # DEBUGGING - Overfitting the model
             # if flag_overfit:
@@ -1338,8 +1341,9 @@ def main():
                             "throughput_examples": experiment_config["effective_batch_size"] / batch_time,
                         }, step=completed_steps)
 
+
             # 4: num_workers (dataloader)
-            eval_batch_cnt += 4
+            eval_batch_cnt += 4 
             # =============================== < Update Step END  > ===============================
             
 
