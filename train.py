@@ -77,10 +77,10 @@ def parse_args():
     )
 
 
-    # <MIN> Setting action tokenization mode
+    # <MIN> Setting states_tokenization_mode
     parser.add_argument(
-        "--action_tokenization_mode", type=str, default="compression",
-        help="Action tokenization_mode, please use 'sampling' before implementing action compressor"
+        "--states_tokenization_mode", type=str, default="compression",
+        help="States tokenization_mode, please use 'sampling' before implementing states compressor"
     )
 
     # Shard fetching size configuration
@@ -203,9 +203,10 @@ def parse_args():
     parser.add_argument(
         "--max_eval_steps",
         type=int,
-        default=int(100),
+        default=int(30),
         help="Only evaluate on `max_eval_steps` batches of validation data per process, faster.",
     )
+    # DEPRECATED
     parser.add_argument(
         "--eval_every_n_steps",
         type=int,
@@ -267,7 +268,7 @@ def parse_args():
     parser.add_argument(
         "--checkpointing_steps",
         type=str,
-        default="1000",
+        default="10000",
         help="Whether the various states should be saved at the end of every n steps, or 'epoch' for each epoch.",
     )
     parser.add_argument("--seed", type=int, default=42, help="A seed for reproducible training.")
@@ -526,11 +527,11 @@ def main():
 
 
     # =============================== < Dataset Fetching BEGIN > ===============================
-    # < CHECK > After implementing compressor in data.py, change the action_tokenization_mode into compression
+    # < CHECK > After implementing compressor in data.py, change the states_tokenization_mode into compression
     # Set the number of shards to fetch with (shard_limit, shard_offset)
     train_dataset = RawTokenDataset(args.train_data_dir, window_size=args.window_size,
                                     stride=args.stride, filter_overlaps=args.filter_overlaps, 
-                                    split = "train", action_tokenization_mode = args.action_tokenization_mode,
+                                    split = "train", states_tokenization_mode = args.states_tokenization_mode,
                                     shard_limit = args.shard_limit, shard_offset = args.shard_offset,
                                     )
 
@@ -545,7 +546,7 @@ def main():
     if not args.overfit_first_batch:
         eval_dataset = RawTokenDataset(args.val_data_dir, window_size=args.window_size,
                                        stride=args.stride, filter_overlaps=True, 
-                                       split = "val", action_tokenization_mode = args.action_tokenization_mode)
+                                       split = "val", states_tokenization_mode = args.states_tokenization_mode)
     
     # ==========================================================================================
     # < CODE READING (SEUNGGI MIN) >
@@ -751,8 +752,15 @@ def main():
     # HARD - CODED TO BE THE NUMBER OF OPTIMIZATIONS IN A BATCH (2: the number of 'mask-able' frames,)
     
     # < HANDLED >
-    num_update_steps_per_epoch = math.ceil(len(train_dataloader) * 2 * args.maskgit_steps 
+    # len(train_dataloader) = num_samples / batch_size (argument of train_dataloader)
+    # 3: number of masked frames
+    # args.maskgit_steps: unmasking steps
+    # Therefore,
+    # 66210 samples
+    # => ceil(66,210 / 4) * 3 * 8 => 397,272
+    num_update_steps_per_epoch = math.ceil(len(train_dataloader) * 3 * args.maskgit_steps 
                                                 / args.gradient_accumulation_steps)
+    
 
     if args.max_train_steps is None:
         args.max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
@@ -834,7 +842,13 @@ def main():
     # e.g. len(mini_batch) = 32, len(batch) = 128, -> gradient_accumulation_steps == 4
     
     # < HANDLED >
-    num_update_steps_per_epoch = math.ceil(len(train_dataloader) * 2 * args.maskgit_steps 
+    # len(train_dataloader) = num_samples / batch_size (argument of train_dataloader)
+    # 3: number of masked frames
+    # args.maskgit_steps: unmasking steps
+    # Therefore,
+    # 66210 samples
+    # => ceil(66,210 / 4) * 3 * 8 => 397,272
+    num_update_steps_per_epoch = math.ceil(len(train_dataloader) * 3 * args.maskgit_steps 
                                                 / args.gradient_accumulation_steps)
     if overrode_max_train_steps:
         # <CR MIN> The number of optimization steps in total
@@ -1005,16 +1019,16 @@ def main():
 
         # < CHECK > Sequence dimensions
         # HARD-CODED
-        T = 3
+        T = 6
         H = 32 
         W = 32
 
         mask_id = 64000
         
         # eval counter per batch
-        eval_batch_cnt = 0
+        eval_mini_batch_cnt = 0
 
-
+        # len(batch) = args.per_device_batch_size
         for step, batch in enumerate(active_dataloader):
 
             # # DEBUGGING - Overfitting the model
@@ -1039,21 +1053,26 @@ def main():
 
             # < TO BE CONFIRMED > raw input_ids of current batch
             input_ids_raw = batch["input_ids"].reshape(batch_size, T, H, W) 
-            labels_raw = batch["labels"].reshape(batch_size, T, H, W)
+            
+            batch["labels"] = batch["labels"].reshape(batch_size, T, H, W)
+            labels_raw = batch["labels"]
 
 
             # sequence-wise step -> frame index
-            for step_seq in range (T - 1):
+            for step_seq in range(3, T):
                 
                 # < TO BE CONFIRMED > Batch dimension handled 
-                batch["labels"] = labels_raw[:, :step_seq + 2]
-                batch["step_seq"] = step_seq                # 0 ~ (len_seq - 2)
+                # batch["labels"] = labels_raw[:, :step_seq + 2]
+                
+                # while calculating loss, only the frames (0 ~ step_seq) are considered for loss caculation
+                # 0 ~ : mask corruption 
+                batch["step_seq"] = step_seq                
 
                 # <CR MIN> NOTE: batch_size: the number of sequences in a batch 
                 
-                # input_ids_chopped = [B (step_seq + 2) H W]
-                input_ids_chopped = input_ids_raw[:, :step_seq + 2]
-                input_ids_last_frame = input_ids_chopped[:, step_seq + 1]
+                # NOT A BUFFER, BUT FOR 정합성                
+                input_ids_buffer = input_ids_raw
+                input_ids_last_frame = input_ids_buffer[:, step_seq]
                 
                 # input_ids_masked_init = [B (step_seq + 2) H W]
                 # mask_map_init = [B H W]
@@ -1112,7 +1131,6 @@ def main():
                     # If is_update_step is False => no_sync -> skip synchronizing gradients
                     ctx_manager = contextlib.nullcontext() if is_update_step else accelerator.no_sync(model)
 
-                    
                     with ctx_manager:
                         
                         if _step > 0:
@@ -1125,10 +1143,10 @@ def main():
 
                         else:
                             current_mask = previous_mask
-                            batch["input_ids"] = input_ids_chopped
+                            batch["input_ids"] = input_ids_buffer
 
-                        frame = batch["input_ids"][:, step_seq + 1]
-                        gt    = labels_raw[:, step_seq + 1]
+                        frame = batch["input_ids"][:, step_seq]
+                        gt    = labels_raw[:, step_seq]
 
                         became_unmasked = previous_mask & ~current_mask
                         frame[became_unmasked] = gt[became_unmasked]
@@ -1337,19 +1355,31 @@ def main():
                             # what is this
                             "throughput_examples": experiment_config["effective_batch_size"] / batch_time,
                         }, step=completed_steps)
-
-            # 4: num_workers (dataloader)
-            eval_batch_cnt += 4
+                
+                # Unmasking the frame entirely
+                batch["input_ids"][:, step_seq] = labels_raw[:, step_seq]
+                
+        
+            # 4: per_device_train_batch_size (dataloader)
+            eval_mini_batch_cnt += 1
             # =============================== < Update Step END  > ===============================
             
-
             #if completed_steps % args.eval_every_n_steps == 0:
             
             # HARD CODE TO TAKE 100 as eval batch step interval to keep the number of eval steps
+            # len(eval_mini_batch_cnt) = len(dataloader)
             # => 66210 // 4 // 100 = ~ 165 
             # => 662100 // 4 // 1000 = ~165 (Original interval) 
-            if eval_batch_cnt <= args.max_eval_steps and eval_batch_cnt % 100 == 0:
+            # per batch step = 3 * args.maskgit_steps(8)
+            
+            # evaluation activated in every.. 
+            # eval_mini_batch_cnt: 5 => 120 steps
+            # eval_mini_batch_cnt: 25 => 600 steps
+            # eval_mini_batch_cnt: 50 => 1200 steps
+            # eval_mini_batch_cnt: 100 => 2400 steps
+            if eval_mini_batch_cnt % 100 == 0:
                 
+                print("evaluating..")
 
                 eval_losses = []
 
@@ -1358,14 +1388,14 @@ def main():
 
                 # < CHECK > Sequence dimensions
                 # HARD-CODED
-                T = 3
+                T = 6
                 H = 32 
                 W = 32
 
                 mask_id = 64000
                 
                 # eval counter per batch
-                eval_batch_cnt = 0
+                eval_mini_batch_cnt = 0
 
                 # Compute token-level accuracy (w/ teacher forcing)
                 num_correct = 0
@@ -1378,21 +1408,21 @@ def main():
                 
                     # < TO BE CONFIRMED > raw input_ids of current batch
                     input_ids_raw = batch["input_ids"].reshape(batch_size, T, H, W) 
-                    labels_raw = batch["labels"].reshape(batch_size, T, H, W)
+                    batch["labels"] = batch["labels"].reshape(batch_size, T, H, W)
+                    labels_raw = batch["labels"]
                        
                         
                     # sequence-wise step -> frame index
-                    for step_seq in range (T - 1):
+                    for step_seq in range (3, T):
                         
                         # < TO BE CONFIRMED > Batch dimension handled 
-                        batch["labels"] = labels_raw[:, :step_seq + 2]
-                        batch["step_seq"] = step_seq                # 0 ~ (len_seq - 2)
+                        batch["step_seq"] = step_seq                
 
                         # <CR MIN> NOTE: batch_size: the number of sequences in a batch 
                         
-                        # input_ids_chopped = [B (step_seq + 2) H W]
-                        input_ids_chopped = input_ids_raw[:, :step_seq + 2]
-                        input_ids_last_frame = input_ids_chopped[:, step_seq + 1]
+                        # NOT A BUFFER, BUT FOR 정합성                
+                        input_ids_buffer = input_ids_raw
+                        input_ids_last_frame = input_ids_buffer[:, step_seq]
                         
                         # input_ids_masked_init = [B (step_seq + 2) H W]
                         # mask_map_init = [B H W]
@@ -1444,8 +1474,7 @@ def main():
 
                         for _step in range(args.maskgit_steps):
 
-                            
-
+                        
                             if _step > 0:
                                 mask_ratio = cosine_scheduler(_step)
                                 current_mask = unmask_one_frame(previous_mask, mask_ratio)
@@ -1456,10 +1485,10 @@ def main():
 
                             else:
                                 current_mask = previous_mask
-                                batch["input_ids"] = input_ids_chopped
+                                batch["input_ids"] = input_ids_buffer
 
-                            frame = batch["input_ids"][:, step_seq + 1]
-                            gt    = labels_raw[:, step_seq + 1]
+                            frame = batch["input_ids"][:, step_seq]
+                            gt    = labels_raw[:, step_seq]
 
                             became_unmasked = previous_mask & ~current_mask
                             frame[became_unmasked] = gt[became_unmasked]
@@ -1535,9 +1564,11 @@ def main():
                             # logger.info(f"{completed_steps=} {perplexity=} {eval_loss=} {eval_teacher_acc=}")
                             
                             eval_teacher_acc = num_correct / num_total
-                            
                             # DEBUGGING - commented out to prevent bottleneck on training
                             # logger.info(f"{step=} {eval_teacher_acc=}")
+
+                        # After one sequence, fully unmask the unmasked frame
+                        batch["input_ids"][:, step_seq] = labels_raw[:, step_seq]
 
                     # val dataset has 50300 pixel frames => 2959 sequences
                     # per step, dataloader processes 4 (num_workers) batches
@@ -1545,6 +1576,8 @@ def main():
                     # For faster training, set the number of val batches to be 400 (100 steps) 
                     if step > args.max_eval_steps:
                         break
+                    elif step % 10 == 0:
+                        print(f"eval step: {step}")
 
                 eval_losses = torch.stack(eval_losses)
                 eval_loss = torch.mean(eval_losses).item()

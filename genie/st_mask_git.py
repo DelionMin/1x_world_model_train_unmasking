@@ -13,7 +13,8 @@ from genie.factorization_utils import FactorizedEmbedding, factorize_labels
 from genie.config import GenieConfig
 from genie.st_transformer import STTransformerDecoder, STTransformerDecoderWorldModel
 
-from genie.action_embedding import JointAngleEmbedding, GripperEmbedding, VelocityEmbedding
+from genie.states_embedding import JointAngleEmbedding, GripperEmbedding, VelocityEmbedding
+from genie.states_compressor import WindowMLPCompressor
 
 def cosine_schedule(u):
     """ u in [0, 1] """
@@ -80,8 +81,7 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
 
         # < MIN > Hardcoded config.T to be 3
         # self.pos_embed_TSC = torch.nn.Parameter(torch.zeros(1, config.T, config.S, config.d_model))
-        self.pos_embed_TSC_2 = torch.nn.Parameter(torch.zeros(1, 2, config.S, config.d_model))
-        self.pos_embed_TSC_3 = torch.nn.Parameter(torch.zeros(1, 3, config.S, config.d_model))
+        self.pos_embed_TSC = torch.nn.Parameter(torch.zeros(1, 6, config.S, config.d_model))
 
         # <CR MIN> A dummy class to implement mask
         # FYI) Token id = latent pixel
@@ -93,6 +93,10 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
             d_model=config.d_model,
             mask_token_id=self.mask_token_id,
         )
+
+        self.states_compressor = WindowMLPCompressor(d_model=config.d_model, num_windows=6, hidden_mult=2.0,
+                                 flatten_time=True, dropout=0.1)
+
 
         cls = FixedMuReadout if config.use_mup else nn.Linear  # (Fixed)MuReadout might slow dow down compiled training?
         
@@ -194,13 +198,49 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
             return predicted_tokens
 
     @staticmethod
-    def init_mask(prompt_THW):
+    def init_mask(self, prompt_THW):
         # since we generate 1 image at a time, the mask should be for a single frame, not across all frames.
         T, H, W = prompt_THW.size(1), prompt_THW.size(2), prompt_THW.size(3)
 
         # <CR MIN> unmasked = [B, S]
         unmasked = torch.zeros(prompt_THW.size(0), H * W, dtype=torch.bool, device=prompt_THW.device)
         return unmasked
+
+
+
+    def _prepare_states_TJC(self, states_raw_TJ: torch.FloatTensor) -> torch.FloatTensor:
+        # ==================================== < states embedding > BEGIN ====================================
+        # < CHECK > 
+        # 1) 0~20: angle data of joints (take sin, cos to prevent boundary issues around 2 * pi) 
+        states_joint_TJ = states_raw_TJ[:, :, :21]
+        # 2) 21, 22: grippers indicating whether grip is on/off (still in float, semantically boolean)
+        states_grippers_TJ = states_raw_TJ[:, :, 21:23]
+        # 3) 23, 24: linear velocity, angular velocity
+        # Even though these values are scalar, to keep the dimension of [B T J], slice is used to index 1 element 
+        states_linear_velocity_TJ = states_raw_TJ[:, :, 23:24]        
+        states_angular_velocity_TJ = states_raw_TJ[:, :, 24:25]
+
+
+        states_joint_TJC = self.action_joint_embed(states_joint_TJ)
+        states_grippers_TJC = self.action_grippers_embed(states_grippers_TJ)
+        states_linear_velocity_TJC = self.action_linear_velocity_embed(states_linear_velocity_TJ)
+        states_angular_velocity_TJC = self.action_angular_velocity_embed(states_angular_velocity_TJ)
+
+        # states_TJC = [B T(34) J(25) d_model]
+        states_raw_TJC = torch.cat(
+            [states_joint_TJC, states_grippers_TJC, states_linear_velocity_TJC, states_angular_velocity_TJC],
+            dim=2
+        )
+
+        # ===================================== < states embedding > END =====================================
+
+        # ===================================== < states compressing > BEGIN =====================================
+        # states_TJC = [B T(6) J C]
+        states_TJC = self.states_compressor(states_raw_TJC)
+        # ====================================== < states compressing > END ======================================
+        return states_TJC
+
+
 
     @torch.no_grad()
     def maskgit_generate(
@@ -267,8 +307,6 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         # <CR MIN> C is for token embedding
         # <CR MIN> Conducts spatio-temporal self attention
         logits_CTHW = self.compute_logits(prompt_THW)
-
-
 
         # <CR MIN> T = out_t
         # logits_CHW = [B C H W]
@@ -443,12 +481,12 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
 
     def maskgit_generate_world_model(
         self,
-        prompt_THW: torch.LongTensor,
-        prompt_actions_TJ: torch.FloatTensor,
+        prompt_THW: torch.LongTensor,              # [1, 6, 32, 32]
+        prompt_states_raw_TJ: torch.FloatTensor,   # [1, 34, 25]
         out_t: int,
-        maskgit_steps: int = 1,
+        maskgit_steps: int = 8,
         temperature: float = 0.0,
-        unmask_mode: str = "random",
+        unmask_mode: str = "greedy",
     ) -> tuple[torch.LongTensor, torch.FloatTensor]:
         """
         Performs MaskGIT-style inference to predict frame `out_t`.
@@ -493,59 +531,62 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         assert torch.all(prompt_THW[:, out_t:] == self.mask_token_id), \
             f"when generating z{out_t}, frames {out_t} and later must be masked"
 
-
         bs, t, h, w = prompt_THW.size(0), prompt_THW.size(1), prompt_THW.size(2), prompt_THW.size(3)
 
-
-        # < CHECK > Removing other masks then t = out_t
-        prompt_THW = prompt_THW[:, :(out_t + 1)]
-        assert prompt_THW.shape[1] == out_t + 1
-
+        # [B S(H*W)]
         unmasked = self.init_mask(prompt_THW)
+        
+        # prompt_states_TJC = [B T(6) J d_model]
+        prompt_states_TJC = self._prepare_states_TJC(prompt_states_raw_TJ)
 
         # < CHECK > Added prompt_actions_TJ
-        logits_CTHW = self.compute_logits_world_model(prompt_THW, prompt_actions_TJ)
+        logits_CTHW = self.compute_logits_world_model(prompt_THW, prompt_states_TJC)
 
+        # [B C H W] logits of the unmasked frame
         logits_CHW = logits_CTHW[:, :, out_t]
-        orig_logits_CHW = logits_CHW.clone()  # Return these original logits, not logits after partially sampling.
         
 
         for step in tqdm(range(maskgit_steps)):
             
 
             if step > 0:  # recompute logits with updated prompt // compute_logits returns (B)CTHW
-                logits_CHW = self.compute_logits_world_model(prompt_THW, prompt_actions_TJ)[:, :, out_t]
+                logits_CHW = self.compute_logits_world_model(prompt_THW, prompt_states_TJC)[:, :, out_t]
 
+            # factored_logits = [B V N H W]
             factored_logits = rearrange(logits_CHW, "b (num_vocabs vocab_size) h w -> b vocab_size num_vocabs h w",
                                         vocab_size=self.config.factored_vocab_size,
                                         num_vocabs=self.config.num_factored_vocabs)
 
-            # < CHECK > Temperature logical flaw handled
+            # factored_probs = [B V N H W]
             factored_probs = torch.softmax(factored_logits / max(temperature, 1e-8), dim=1)
 
             samples_HW = torch.zeros((bs, h, w), dtype=torch.long, device=prompt_THW.device)
             confidences_HW = torch.ones((bs, h, w), dtype=torch.float, device=prompt_THW.device)
             
-            
+            # probs: [B vocab_size H W] / unbound with num_vocabs
             for probs in factored_probs.flip(2).unbind(2):
                 if temperature <= 1e-8:  # greedy sampling
                     sample = probs.argmax(dim=1)
                 else:
                     # Categorical expects last dim to be channel dim
                     dist = torch.distributions.categorical.Categorical(
-                        # < CHECK > Temperature logical flaw handled
                         probs=rearrange(probs, "b vocab_size ... -> b ... vocab_size"))
+                    # dist = [B H W vocab_size]
+                    # sample = [B H W]
                     sample = dist.sample()
-
+                # samples_HW = [B H W]
+                # *= : Unfactorizing
                 samples_HW *= self.config.factored_vocab_size
+                # Accumulating factors
                 samples_HW += sample
 
+                # confidences_HW 'multiplies up' the probabilities of sampled class
+                # Again, unfactorization with joint probability
+                # confidences_HW = [B H W]
                 confidences_HW *= torch.gather(probs, 1, sample.unsqueeze(1)).squeeze(1)
 
             prev_unmasked = unmasked.clone()
-            
             prev_img_flat = rearrange(prompt_THW[:, out_t], "B H W -> B (H W)")
-
             samples_flat = samples_HW.reshape(bs, self.config.S)
 
 
@@ -577,16 +618,14 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
             prompt_THW[:, out_t] = samples_HW
 
         # Return the final sample and logits
-        return samples_HW, rearrange(
-            orig_logits_CHW, "B (num_vocabs vocab_size) H W -> B vocab_size num_vocabs H W",
-            vocab_size=self.config.factored_vocab_size, num_vocabs=self.config.num_factored_vocabs, H=h, W=w
-        )
-
+        return samples_HW, logits_CHW
+        
     # ======================================= < MaskGIT for World Model > END =======================================
 
 
 
     def compute_loss_and_acc(self, logits_CTHW, targets_THW, relevant_mask_THW):
+        
         # Video token prediction
         targets_THW = targets_THW.clone()
         
@@ -605,8 +644,8 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
     
         # Since cross-entropy is in log, factors MUST be summed, not mulitplied
         # From sum to mean to sustain similar scale of loss without factorization
-        # loss_THW = F.cross_entropy(factored_logits, factored_targets, reduction="none").sum(dim=1)
-        loss_THW = F.cross_entropy(factored_logits, factored_targets, reduction="none").mean(dim=1)
+        # loss_THW = F.cross_entropy(factored_logits, factored_targets, reduction="none").mean(dim=1)
+        loss_THW = F.cross_entropy(factored_logits, factored_targets, reduction="none").sum(dim=1)
 
         acc_THW = (factored_logits.argmax(dim=1) == factored_targets).all(dim=1)
         
@@ -643,7 +682,7 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
 
     # ======================================= < compute_logits_world_model > BEGIN =======================================
 
-    def compute_logits_world_model(self, x_THW, actions_TJ, step_seq):
+    def compute_logits_world_model(self, x_THW, states_TJC):
         # x_THW is for z0,...,zT while x_targets is z1,...,zT
         
         # < CHECK > 'out_t' indicates the last temporal index for action
@@ -654,44 +693,32 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         # <CR MIN> token_embed.forward(x_TS) -> returns a tensor but with embedding attached
         # Factorized tokens
         # C indicates embedding vector in 'd_model'
+        # x_TSC = [B T(6) S C]
         x_TSC = self.token_embed(x_TS)
 
-        # < CHECK > 
-        # 1) 0~20: angle data of joints (take sin, cos to prevent boundary issues around 2 * pi) 
-        actions_joint_TJ = actions_TJ[:, :, :21]
-        # 2) 21, 22: grippers indicating whether grip is on/off (still in float, semantically boolean)
-        actions_grippers_TJ = actions_TJ[:, :, 21:23]
-        
-        # 3) 23, 24: linear velocity, angular velocity
-        # Even though these values are scalar, to keep the dimension of [B T J], slice is used to index 1 element 
-        actions_linear_velocity_TJ = actions_TJ[:, :, 23:24]        
-        actions_angular_velocity_TJ = actions_TJ[:, :, 24:25]
-
-
-        actions_joint_TJC = self.action_joint_embed(actions_joint_TJ)
-        actions_grippers_TJC = self.action_grippers_embed(actions_grippers_TJ)
-        actions_linear_velocity_TJC = self.action_linear_velocity_embed(actions_linear_velocity_TJ)
-        actions_angular_velocity_TJC = self.action_angular_velocity_embed(actions_angular_velocity_TJ)
-
-
-        actions_TJC = torch.cat(
-            [actions_joint_TJC, actions_grippers_TJC, actions_linear_velocity_TJC, actions_angular_velocity_TJC],
-            dim=2
-        )
 
         # additive embeddings, using the same vocab space
         # <CR MIN> Positional embedding is learnable
         # self.decoder = STTransformerDecoderWorldModel
 
-        if step_seq == 0:
-            pos_embed_TSC = self.pos_embed_TSC_2
-        else:
-            pos_embed_TSC = self.pos_embed_TSC_3
+        # positional embedding applied
+        x_TSC = x_TSC + self.pos_embed_TSC
 
-        x_TSC = self.decoder_world_model(x_TSC + pos_embed_TSC, actions_TJC)
+        T, S = x_TSC.size(1), x_TSC.size(2)
+        J = states_TJC.size(2)
+        N = S + J
+
+        # States prefixing
+        x_TNC = torch.cat([x_TSC, states_TJC], dim = 2)
+
+        x_TNC = self.decoder_world_model(x_TNC)
+        
+        # Do not include action tokens for loss computation
+        x_TSC = x_TNC[:, :, :S]
 
         # <CR MIN> Converting embedding vectors into logits(raw class score for classification)
         # C = 120 (40 + 40 + 40, after factorization)
+
         x_next_TSC = self.out_x_proj(x_TSC)
 
         logits_CTHW = rearrange(x_next_TSC, "B T (H W) C -> B C T H W", H=self.h, W=self.w)
@@ -701,7 +728,7 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
     # ======================================== < compute_logits_world_model > END ========================================
     
 
-    def forward(self, input_ids, labels, actions, step_seq):
+    def forward(self, input_ids, labels, states, step_seq):
         '''
         from data.py -> collator_fn, you can define which data to get from batch dataset
         
@@ -715,33 +742,19 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         '''
 
         # < CHECK > actions 'Temporal', 'Joint'
-        actions_TJ = actions
 
-        # < CHECK > Collator fn 츨력 받는다 그래서 argument
-        # <CR MIN>
-        # T: Temporal
-        # H: Height
-        # W: Width
 
-        # < MIN > Hardcoded config.T to be 3
-        # T, H, W = self.config.T, self.h, self.w
-        H, W = self.h, self.w
+        # states_raw_TJ = [B T(34) 25]
+        states_raw_TJ = states 
 
-        # < TO BE CONFIRMED > 
-        T = step_seq + 2
+        states_TJC = self._prepare_states_TJC(states_raw_TJ)
 
-        # <CR MIN> De-flattening THW
-        # e.g. [2, 4096] -> [2, 4, 32, 32]
-        # < TO BE CONFIRMED > input_ids are reshaped in train.py         
-        # x_THW = rearrange(input_ids, "B (T H W) -> B T H W", T=T, H=H, W=W)
+        # x_THW = [B T H W] // T = 6  
         x_THW = input_ids
 
         # ================================= < World Model applied > BEGIN =================================
 
-        # <CR MIN> C(in d_model) is for embedding
-        
-        # DEBUGGING - Checking compute logits
-        logits_CTHW = self.compute_logits_world_model(x_THW, actions_TJ, step_seq)
+        logits_CTHW = self.compute_logits_world_model(x_THW, states_TJC)
 
         # ================================= < World Model applied > END =================================
 
@@ -749,9 +762,12 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         # labels = rearrange(labels, "B (T H W) -> B T H W", T=T, H=H, W=W)
 
         # Record the loss over masked tokens only to make it more comparable to LLM baselines
+        # relevant_mask = [B T H W]
         relevant_mask = x_THW[:, :] == self.mask_token_id  # could also get mask of corrupted tokens by uncommenting line in `get_maskgit_collator`
-        relevant_loss, relevant_acc = self.compute_loss_and_acc(logits_CTHW, labels, relevant_mask)
+        # Exclude the rest of masked frames from loss computation
+        relevant_mask[:, (step_seq+1):, :, :] = False
 
+        relevant_loss, relevant_acc = self.compute_loss_and_acc(logits_CTHW, labels, relevant_mask)
 
         return ModelOutput(loss=relevant_loss, acc=relevant_acc, logits=logits_CTHW)
 

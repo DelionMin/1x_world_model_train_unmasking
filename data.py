@@ -3,7 +3,7 @@ import math
 import os
 import random
 from pathlib import Path
-from typing import Literal
+from typing import Optional, Literal
 
 import numpy as np
 import torch
@@ -93,91 +93,202 @@ def save_actions_sequence_shard(
 # Since tokens are divided into 100 shards, this class implements a whole mmap object 
 # to apply np.mmap to every shard in the directory
 
-class MultiMemmap:
-    def __init__(self, data_shards, metadata_shards, dtype, shape_per_sample, 
-    mode: Literal["video", "states", "segment_idx"] = "video"):
-        """
-        data_shards      : list of paths to .bin shards
-        metadata_shards  : list of paths to .json metadata shards
-        dtype            : np.dtype of stored data
-        shape_per_sample : tuple of sample shape (can be empty tuple for scalar)
-        """
-        self.shape_per_sample = tuple(shape_per_sample)
-        self.ndim = len(shape_per_sample)
+import numpy as np
+import json, math
+from typing import Optional, Literal
 
-        # Load metadata
-        
-        # <MIN> Cummulated sum of each shard
-        # length: [100, 200, 300, 400]
-        # cum_sum: [0, 100, 300, 600, 1000]
-        
+class MultiMemmap:
+    def __init__(
+        self,
+        data_shards,
+        metadata_shards,
+        dtype,
+        shape_per_sample,
+        mode: Literal["video", "states", "segment_idx"] = "video",
+        *,
+        # states windowing
+        window_size: Optional[int] = 17,
+        window_stride: Optional[int] = 17,
+        end_align: bool = True,
+        # non-states grouping (legacy)
+        frames_per_sample: int = 17,
+        # segment ids (ignored now; shard=segment)
+        segment_metadata_shards=None,
+        segment_dtype=np.int32,
+    ):
+        self.mode = mode
+        self.shape_per_sample = tuple(shape_per_sample)  # per-FRAME shape for states
+        self.ndim = len(self.shape_per_sample)
+
+        self.window_size = int(window_size) if window_size is not None else None
+        self.window_stride = int(window_stride) if window_stride is not None else None
+        if self.window_size is not None and self.window_stride is None:
+            self.window_stride = self.window_size
+        self.end_align = bool(end_align)
+
+        self.frames_per_sample = int(frames_per_sample)
+
+        self.maps = []
         self.lengths = []
         self.cumsum = [0]
 
-        self.maps = []
+        # frame-based tracking for states windowing
+        self._frame_lengths = []
+        self._frame_cumsum = [0]
 
+        # optional segment maps (ignored in shard-based mode)
+        self._seg_maps = []
+
+        # Data fetch sanity check buffer
+        self._N = None
+
+        # ------------- load primary shards -------------
         for data_fp, meta_fp in zip(sorted(data_shards), sorted(metadata_shards)):
             meta = json.load(open(meta_fp))
-            
-            # NOT UNDERSTOOD -> 일단 전체 프레임 개수 17 나눈 뒤 올림해서 latent frame token 만듦
-            num_samples = meta["shard_num_frames"]
-            num_samples = math.ceil(num_samples / 17)
-
-            self.lengths.append(num_samples)
-            self.cumsum.append(self.cumsum[-1] + num_samples)
-
-            # Memory-map this shard
+            shard_num_frames = int(meta["shard_num_frames"])
             mm = np.memmap(data_fp, dtype=dtype, mode="r")
-            # <MIN> Checks the flattened length IAW shape passed as an argument
-            expected_size = num_samples * (np.prod(self.shape_per_sample) if self.shape_per_sample else 1)
-            if mm.size != expected_size:
-                raise ValueError(f"Shard {data_fp} has size {mm.size}, "
-                                 f"expected {expected_size} for {num_samples} samples")
-            # <MIN> Concatenating batch size after confirming the file is valid
-            new_shape = (num_samples,) + self.shape_per_sample
-            mm = mm.reshape(new_shape)
+
+            if self.mode == "states" and self.window_size is not None:
+                # If user accidentally passed (T,J), auto-detect and reduce to per-frame
+                frame_shape = self.shape_per_sample
+                if len(frame_shape) >= 1 and frame_shape[0] == self.window_size:
+                    frame_shape = frame_shape[1:]  # e.g., (25,)
+                elems_per_frame = (np.prod(frame_shape) if frame_shape else 1)
+
+                num_frames = shard_num_frames
+                expected_size = num_frames * elems_per_frame
+                if mm.size != expected_size:
+                    raise ValueError(
+                        f"Shard {data_fp} has size {mm.size}, expected {expected_size} "
+                        f"for {num_frames} frames (states window mode)"
+                    )
+                mm = mm.reshape((num_frames,) + tuple(frame_shape))
+
+                self._frame_lengths.append(num_frames)
+                self._frame_cumsum.append(self._frame_cumsum[-1] + num_frames)
+
+                self.lengths.append(num_frames)
+                self.cumsum.append(self.cumsum[-1] + num_frames)
+
+                self._states_frame_shape = tuple(frame_shape)
+
+            else:
+                elems_per_sample = (np.prod(self.shape_per_sample) if self.shape_per_sample else 1)
+                if self.mode == "segment_idx":
+                    num_samples = shard_num_frames  # scalar per frame
+                else:
+                    num_samples = math.ceil(shard_num_frames / max(1, self.frames_per_sample))
+
+                expected_size = num_samples * elems_per_sample
+                if mm.size != expected_size:
+                    raise ValueError(
+                        f"Shard {data_fp} has size {mm.size}, expected {expected_size} "
+                        f"for {num_samples} samples"
+                    )
+                mm = mm.reshape((num_samples,) + self.shape_per_sample)
+                self.lengths.append(num_samples)
+                self.cumsum.append(self.cumsum[-1] + num_samples)
+
             self.maps.append(mm)
 
-        self.total_len = self.cumsum[-1]
+        # ------------- shard-based windowing -------------
+        if self.mode == "states" and self.window_size is not None:
+            win, stride = self.window_size, self.window_stride
+            starts = []
+            start_seg_ids = []
+
+            for shard_i, seg_len in enumerate(self._frame_lengths):
+                base = self._frame_cumsum[shard_i]
+                gend = base + seg_len
+                last_needed = gend - win
+
+                # stride loop
+                these = list(range(base, last_needed + 1, stride))
+                # force last alignment
+                if self.end_align and (not these or these[-1] != last_needed):
+                    these.append(last_needed)
+
+                starts.extend(these)
+                start_seg_ids.extend([shard_i] * len(these))
+
+            self._window_starts = np.asarray(starts, dtype=np.int64)
+            self.total_len = len(self._window_starts)
+
+            self.sample_shape = (win,) + getattr(self, "_states_frame_shape", self.shape_per_sample)
+
+        else:
+            self.total_len = self.cumsum[-1]
+            self.sample_shape = self.shape_per_sample
 
     def __len__(self):
         return self.total_len
 
-    def __getitem__(self, idx):
+    def _locate_frame(self, frame_idx: int):
+        shard_i = np.searchsorted(self._frame_cumsum, frame_idx, side="right") - 1
+        local_idx = frame_idx - self._frame_cumsum[shard_i]
+        return shard_i, local_idx
 
-        # Handle single index
+    def __getitem__(self, idx):
+        if isinstance(idx, (np.generic,)):  # numpy scalar
+            idx = int(idx)
+
+        if self.mode == "states" and self.window_size is not None:
+            if isinstance(idx, int):
+                if idx < 0:
+                    idx += self.total_len
+                if idx < 0 or idx >= self.total_len:
+                    raise IndexError("index out of range")
+                start = int(self._window_starts[idx])
+                win = self.window_size
+                frames = []
+                for g in range(start, start + win):
+                    si, li = self._locate_frame(g)
+                    frames.append(self.maps[si][li])
+                return np.stack(frames, axis=0)
+            elif isinstance(idx, slice):
+                start, stop, step = idx.indices(self.total_len)
+                windows = [self[i] for i in range(start, stop, step)]
+                return (
+                    np.stack(windows, axis=0)
+                    if len(windows)
+                    else np.empty((0, self.window_size) + self.sample_shape[1:], dtype=self.maps[0].dtype)
+                )
+            else:
+                raise TypeError("Invalid index type")
+
+        # legacy modes
         if isinstance(idx, int):
             if idx < 0:
                 idx += self.total_len
             if idx < 0 or idx >= self.total_len:
                 raise IndexError("index out of range")
-
-            # <MIN> searchsorted -> finds out which partition the idx belongs to
-            # arr = np.array([0, 1000, 1800, 3000])            
-            # print(np.searchsorted(arr, 1000, side="left"))   # 1
-            # print(np.searchsorted(arr, 1000, side="right"))  # 2
             shard_i = np.searchsorted(self.cumsum, idx, side="right") - 1
             local_idx = idx - self.cumsum[shard_i]
             return self.maps[shard_i][local_idx]
 
-        # Handle slice
         elif isinstance(idx, slice):
             start, stop, step = idx.indices(self.total_len)
             chunks = []
             for shard_i, mm in enumerate(self.maps):
-                shard_start, shard_end = self.cumsum[shard_i], self.cumsum[shard_i+1]
+                shard_start, shard_end = self.cumsum[shard_i], self.cumsum[shard_i + 1]
                 overlap_start = max(start, shard_start)
                 overlap_end = min(stop, shard_end)
                 if overlap_start < overlap_end:
                     local_start = overlap_start - shard_start
                     local_end = overlap_end - shard_start
                     chunks.append(mm[local_start:local_end:step])
-            return np.concatenate(chunks, axis=0)
+            return (
+                np.concatenate(chunks, axis=0)
+                if chunks
+                else np.empty((0,) + self.sample_shape, dtype=self.maps[0].dtype)
+            )
 
         else:
-            print(f"Error! idx: {idx}")
             raise TypeError("Invalid index type")
 # ======================================= < From ChatGPT END > =======================================
+
+
+
 
 class RawTokenDataset(TorchDataset):
     """ Loads raw uint32 tokens as memmap-backed array """
@@ -192,7 +303,7 @@ class RawTokenDataset(TorchDataset):
         filter_overlaps=False,
         # To apply different algorithm for dataset with / without shards (val doesn't have any shard)
         split: Literal["train", "val"] = "train",
-        action_tokenization_mode: Literal["sampling, compression"] = "compression",
+        states_tokenization_mode: Literal["sampling, compression"] = "compression",
         # ===================== <CHANGE> Shard selection =====================
         shard_limit: int = None,
         shard_offset: int = 0,
@@ -281,7 +392,6 @@ class RawTokenDataset(TorchDataset):
 
 
 
-
         # ================================= < Fetching video (Latent frames) > BEGIN =================================
         # <MIN> video: dtype = np.int32 (ref. cosmos_video_decoder.py)
         video_dtype = np.dtype("int32")
@@ -291,66 +401,291 @@ class RawTokenDataset(TorchDataset):
         # Per sample, therefore, [3 32 32]
         video_token_shape = (3, self.metadata["h"], self.metadata["w"])
         self.data = MultiMemmap(video_shards, metadata_shards, video_dtype, video_token_shape)
+        
+        
+
+
+        # DEBUGGING
+        print(f"len(self.data): {len(self.data)}")
+    
         # ================================== < Fetching video (Latent frames) > END ==================================
         
 
-
-        # <MIN> dtypes compilation
-        # segment_idx: dtype = np.int32 (ref. unpack_data_val.py)
-        # states: dtype = np.float32 (ref. unpack_data_val.py)
-
         '''
-        # <MIN> Since videos are already saved in separate shared, segment_ids can be discarded
-
+        # =========================== < Fetching segment_idx > BEGIN ===========================
         segment_idx_dtype = np.dtype("int32")
         segment_idx_shards = sorted(segment_idx_dir.glob("segment_idx_*.bin"))
         segment_shape = ()
-        self.segment_ids = MultiMemmap(segment_idx_shards, metadata_shards, segment_idx_dtype, segment_shape)
+        
+        self.segment_ids = MultiMemmap(
+            data_shards=segment_idx_shards,
+            metadata_shards=metadata_shards,
+            dtype=np.int32,
+            shape_per_sample=(),          # scalar per frame
+            mode="segment_idx",
+        )
+        # ============================ < Fetching segment_idx > END ============================
         '''
 
+
+        # =========================== < Fetching states > BEGIN ==========================
+
+        def dump_from_sequence(seq, out_dir, shard_size=8192, prefix="states_tok", dtype=np.float32):
+            """
+            seq[i] -> np.ndarray of shape (17, 25).
+            Writes per-sample shards of shape [N, 17, 25].
+            Metadata uses shard_num_frames = N (samples).
+            Returns (data_shards, meta_shards).
+            """
+            out_root = Path(out_dir)
+            out_root.mkdir(parents=True, exist_ok=True)
+
+            buf, data_shards, meta_shards = [], [], []
+            shard_idx = 0
+
+            def flush():
+                nonlocal buf, shard_idx
+                if not buf:
+                    return
+                arr = np.stack(buf, axis=0).astype(dtype, copy=False)  # [N, 3, 25]
+                bin_path  = out_root / f"{prefix}_{shard_idx:05d}.bin"
+                meta_path = out_root / f"meta_{shard_idx:05d}.json"
+                arr.tofile(bin_path)
+                with open(meta_path, "w") as f:
+                    json.dump({
+                        "count": int(arr.shape[0]),
+                        "shard_num_frames": int(arr.shape[0])  # treat as num_samples
+                    }, f)
+                data_shards.append(bin_path)
+                meta_shards.append(meta_path)
+                shard_idx += 1
+                buf = []
+
+            # robust loop (works for lists or memmaps)
+            for i in range(len(seq)):
+                item = np.asarray(seq[i], dtype=dtype)
+                if item.shape != (17, 25):
+                    raise ValueError(f"Expected (17,25), got {item.shape} at index {i}")
+                buf.append(item)
+                if len(buf) >= shard_size:
+                    flush()
+            flush()
+
+            return sorted(map(Path, data_shards)), sorted(map(Path, meta_shards))
+
+        
         states_dtype = np.dtype("float32")
-        # <MIN> states per sample (1 sequence)
-        states_raw_shape = (17, 25)
+        
+        states_raw = MultiMemmap(
+            data_shards=states_shards,
+            metadata_shards=metadata_shards,
+            dtype=np.float32,
+            shape_per_sample=(25,),       # per-frame shape (중요!)
+            mode="states",
+            window_size=17,
+            window_stride=17,
+            end_align=True,       # 세그먼트 적용
+            segment_metadata_shards=metadata_shards,       # (없으면 states와 동일 meta 사용)
+            segment_dtype=np.int32,
+        )
 
-
+        # DEBUGGING 
+        # print(f"len(states_raw): {len(states_raw)}")
 
         # < CHECK > Remove the Error after implementing action compressor
-        if action_tokenization_mode == "compression":
-            raise NotImplementedError("Action compression not implemented yet!")
-            # self.action_tokenizer = self.action_compressor
-        elif action_tokenization_mode == "sampling":
-            self.action_tokenizer = self.action_sampler
+        if states_tokenization_mode == "compression":
+            self.states_tokenizer = self.states_compressor
+        elif states_tokenization_mode == "sampling":
+            self.states_tokenizer = self.states_sampler
         else:
             raise ValueError(
-                f"Invalid action_tokenization_mode: {action_tokenization_mode}. "
+                f"Invalid states_tokenization_mode: {states_tokenization_mode}. "
                 "Please choose either 'sampling' or 'compression'."
             )
 
-        actions_sequence_dir = data_dir / "actions" / action_tokenization_mode
+        print("Tokenizing states..")
+        # states = [B 3 J]
+        # Memmap broken, TO BE COVERED
+        states_tokenized = self.states_tokenizer(states_raw, window_size = 17)
+        print("States Tokenization Finished!")
+        print(f"=> states_tokenized: {states_tokenized.shape}")
 
-        print("Sharding actions..")
-        actions_sequence_shards = save_actions_sequence_shard(
-            states_shards, metadata_shards, states_dtype, actions_sequence_dir, window_size = 17, feature_dim = 25)
-        print("Sharding actions finished!")
+        # Refactoring required 
+        # tok_dir = data_dir / "states_tokenized_3x25"
+        tok_dir = data_dir / "states_17x25"
+        tok_data_shards, tok_meta_shards = dump_from_sequence(states_tokenized, tok_dir)
 
-        # <MIN> actions_sequence_raw = [B 16 J]
-        actions_dtype = np.dtype("float32")
-        actions_raw_shape = (16, 25)
 
-        print("Memmapping actions..")
-        actions_sequence_raw = MultiMemmap(actions_sequence_shards, metadata_shards, actions_dtype, actions_raw_shape)
-        print("Memmapping actions finished!")
+        self.states = MultiMemmap(
+            data_shards=tok_data_shards,
+            metadata_shards=tok_meta_shards,
+            dtype=np.float32,
+            shape_per_sample=(17, 25),
+            mode="video",            # <- generic per-sample path
+            frames_per_sample=1,     # one record == one sample
+            window_size=None,        # ensure windowing is OFF
+            window_stride=None,
+        )
+        # ============================ < Fetching states > END ============================
 
-        # <MIN> self.actions = [B 3 J]
-        # NOTE: actions_raw_shape = [16, 25]
-        print("Tokenizing actions..")
-        self.actions = self.action_tokenizer(actions_sequence_raw, window_size = 16)
-        print("Action Tokenization Finished!")
+        # ============================ < Concatenating sequences to 6 frames > BEGIN ============================
+        def write_sharded_multimemmap(
+            out_root: Path,
+            stream,                 # yields (video6, states6)
+            video6_shape: tuple,    # (6, H, W)
+            states6_shape: tuple,   # (6, J)
+            shard_size: int = 8192,
+            prefix: str = "data6",
+            dtype_video=np.int32,
+            dtype_states=np.float32,
+        ):
+            """
+            Write two synchronized memmap datasets (video6, states6) in shards.
 
-        # ============================ < Binary files fetching END > ============================
+            stream must yield tuples:
+            video6  : np.ndarray with shape == video6_shape,  dtype castable to dtype_video
+            states6 : np.ndarray with shape == states6_shape, dtype castable to dtype_states
+
+            Returns:
+            video6_shards  : [Path, ...]
+            states6_shards : [Path, ...]
+            meta_shards    : [Path, ...]   # JSON with {"shard_num_frames": n}
+            """
+            out_root = Path(out_root)
+            out_root.mkdir(parents=True, exist_ok=True)
+
+            video6_shards, states6_shards, meta_shards = [], [], []
+            buf_v, buf_s = [], []
+            shard_idx = 0
+
+            def _flush():
+                nonlocal buf_v, buf_s, shard_idx
+                if not buf_v:
+                    return
+                n = len(buf_v)
+                assert n == len(buf_s), "buffer length mismatch between video and states"
+
+                v_arr = np.asarray(buf_v, dtype=dtype_video)   # (n, 6, H, W)
+                s_arr = np.asarray(buf_s, dtype=dtype_states)  # (n, 6, J)
+                # validate shapes
+                if v_arr.shape[1:] != tuple(video6_shape):
+                    raise ValueError(f"video shard shape {v_arr.shape} tail != {video6_shape}")
+                if s_arr.shape[1:] != tuple(states6_shape):
+                    raise ValueError(f"states shard shape {s_arr.shape} tail != {states6_shape}")
+
+                v_fp = out_root / f"{prefix}.video6.{shard_idx:05d}.mmap"
+                s_fp = out_root / f"{prefix}.states6.{shard_idx:05d}.mmap"
+                m_fp = out_root / f"{prefix}.meta.{shard_idx:05d}.json"
+
+                # write memmaps
+                vm = np.memmap(v_fp, dtype=dtype_video, mode="w+", shape=v_arr.shape)
+                vm[:] = v_arr
+                del vm  # flush to disk
+
+                sm = np.memmap(s_fp, dtype=dtype_states, mode="w+", shape=s_arr.shape)
+                sm[:] = s_arr
+                del sm
+
+                with open(m_fp, "w") as f:
+                    json.dump({
+                        "shard_num_frames": int(n),   # treat as "num_samples" for readers
+                        "video6_shape": tuple(video6_shape),
+                        "states6_shape": tuple(states6_shape),
+                    }, f)
+
+                video6_shards.append(v_fp)
+                states6_shards.append(s_fp)
+                meta_shards.append(m_fp)
+
+                shard_idx += 1
+                buf_v, buf_s = [], []
+
+            for v6, s6 in stream:
+                # quick checks (avoid silent shape drift)
+                if tuple(v6.shape) != tuple(video6_shape):
+                    raise ValueError(f"video6 item has shape {v6.shape}, expected {video6_shape}")
+                if tuple(s6.shape) != tuple(states6_shape):
+                    raise ValueError(f"states6 item has shape {s6.shape}, expected {states6_shape}")
+
+                buf_v.append(v6)
+                buf_s.append(s6)
+                if len(buf_v) >= shard_size:
+                    _flush()
+
+            _flush()
+            return video6_shards, states6_shards, meta_shards
+
+
+        def make_adjacent_pairs(n: int):
+            """Yield (i, i+1) for i in [0, n-2]."""
+            for i in range(n - 1):
+                yield i, i + 1
+
+
+        def concat6_stream(video_mem, states_mem, *, dtype_video=np.int32, dtype_states=np.float32):
+            """
+            Yields (video6, states6) per pair:
+            video6  : (6, H, W) int32
+            states6 : (6, J)    float32
+            """
+            # DEBUGGING
+            print(f"len(video_mem): {len(video_mem)}")
+            print(f"len(states_mem): {len(states_mem)}")
+
+            N = len(video_mem)
+            assert N == len(states_mem), "length mismatch between video and states"
+
+            for i, j in make_adjacent_pairs(N):
+                v6 = np.concatenate([video_mem[i], video_mem[j]], axis=0).astype(dtype_video, copy=False)
+                s6 = np.concatenate([states_mem[i], states_mem[j]], axis=0).astype(dtype_states, copy=False)
+                yield v6, s6
+
+
+        video_mem = self.data                # MultiMemmap: [3,H,W] int32 per sample
+        states_mem = self.states              # MultiMemmap: [17,J]   float32 per sample
+        H, W = self.metadata["h"], self.metadata["w"]
+        J = 25   # 예시
+
+        stream = concat6_stream(video_mem, states_mem)
+
+        video6_shape = (6, H, W)
+        # raw / NOT COMPRESSED YET
+        states6_shape = (34, J)
         
+        (data_dir / "data_6").mkdir(parents=True, exist_ok=True)
+        out_root = data_dir / "data_6"
 
 
+        video6_shards, states6_shards, meta_shards = write_sharded_multimemmap(
+            out_root, stream, video6_shape, states6_shape, shard_size=8192
+        )
+
+        # Reading shards (per-sample, no windowing)
+        self.video_6  = MultiMemmap(
+            video6_shards,  meta_shards, np.int32,  video6_shape,
+            mode="video", frames_per_sample=1
+        )
+
+        # states_6 = [B 34 25]
+        self.states_6 = MultiMemmap(
+            states6_shards, meta_shards, np.float32, states6_shape,
+            mode="video", frames_per_sample=1   # <-- means "just load as samples"
+        )
+        # ============================= < Concatenating sequences to 6 frames > END =============================
+
+
+
+
+        # =========================== < Sanity Check > BEGIN ===========================
+
+        self._N = min(len(self.video_6), len(self.states_6))
+        assert self._N > 0, "Empty dataset"
+        # ============================ < Sanity Check > END ============================
+
+
+
+
+        # ============================ < Binary files fetching END > ============================    
         '''
         # <JUNKYARD>
 
@@ -408,7 +743,8 @@ class RawTokenDataset(TorchDataset):
         '''
 
 
-    def action_sampler(self, actions_sequence_raw, window_size):
+    def states_sampler(self, states_sequence_raw, window_size):
+        # DEPRECATED DEPRECATED DEPRECATED
         """
         Sample the first, middle, and last frames from each sequence.
         
@@ -424,20 +760,23 @@ class RawTokenDataset(TorchDataset):
         # First, middle, and last indices
         sample_indices = np.array([0, window_size // 2, window_size - 1])
 
-        actions_sequence_latent = np.array(actions_sequence_raw)[:, sample_indices, :]
+        states_sequence_latent = np.array(states_sequence_raw)[:, sample_indices, :]
 
-        return actions_sequence_latent
+        return states_sequence_latent
 
 
-    def action_compressor(self, states_sequence_raw, window_size):
-        pass
-        # return actions_sequence_latent
-        # TO BE DEFINED LATER ON
+    def states_compressor(self, states_sequence_raw, window_size):
+        """
+        compression to be handled on the model
+        - Just returning raw data
+        """
+        states_sequence_latent = np.array(states_sequence_raw)
+        return states_sequence_latent
 
 
     def __len__(self):
         # <CR MIN> The number of valid sequences
-        return len(self.data)
+        return len(self.video_6)
 
     def __getitem__(self, idx):
         """
@@ -446,14 +785,27 @@ class RawTokenDataset(TorchDataset):
 
         <CR MIN> Indexing with sequence idx
         """
-        # <MIN> x = [3, 32, 32]
-        x = torch.from_numpy(self.data[idx].astype(np.int64))
+        
+        if not (0 <= idx < self._N):
+            
+            # DEBUGGING
+            print(f"idx {idx} out of [0,{self._N})")
+            print(f"video T: {len(self.video_6[idx])}, state T: {len(self.states_6[idx])}")
+            breakpoint()
+            # DEBUGGING
+
+            # raise IndexError(f"idx {idx} out of [0,{self._N})")
+        
+        
+        # <MIN> x = [6, 32, 32]
+        x = torch.from_numpy(self.video_6[idx].astype(np.int64))
         x = x.flatten()
         
         # <CR MIN>: Initializing mask that it can be set to zero later for masking
         attention_mask = torch.ones_like(x)
 
-        actions = torch.from_numpy(self.actions[idx].astype(np.float32))
+        # <MIN> states = [6, 25]
+        states = torch.from_numpy(self.states_6[idx].astype(np.float32))
 
         
         # <CR MIN> The input 'features' of collator_fn is this dict
@@ -461,8 +813,7 @@ class RawTokenDataset(TorchDataset):
             "input_ids": x,                    # [T*H*W], int64
             "labels": x,                       # [T*H*W], int64
             "attention_mask": attention_mask,  # [T*H*W], int64
-            #"states": states_seq,              # [T, J(=25)], float32
-            "actions": actions,                # [T, J(=25)], float32
+            "states": states,                  # [T, J(=25)], float32
         }
 
 # <CR MIN> (In train.py) collator_fn = get_maskgit_collator (without llama)
@@ -505,12 +856,10 @@ def get_maskgit_collator(config: GenieConfig):
         # NOTE: B means the number of sequences
 
 
-        # ===================================== < Processing states / actions > BEGIN =====================================
-        # action = [B T 25]
-        actions = torch.stack([ex["actions"] for ex in features])
+        # ===================================== < Processing states > BEGIN =====================================
         # states = [B T 25]
-        # states_seq = torch.stack([ex["states"] for ex in features])
-        # ====================================== < Processing states / actions > END ======================================
+        states = torch.stack([ex["states"] for ex in features])
+        # ====================================== < Processing states > END ======================================
 
         # ========================================= < Processing input_ids > BEGIN =========================================
         # <CR MIN> input_ids = [B T*H*W]
@@ -519,26 +868,20 @@ def get_maskgit_collator(config: GenieConfig):
         # <CR MIN> config.T = 16 (=Temporal sequence length)
         # <CR MIN> b: the number of batch (= the number of dictionaries in 'features')
         # < CHECK > Don't know why, but config.T does not change from 16. Therefore, hard-coded to 3
-        x_THW = rearrange(input_ids, "b (t h w) -> b t h w", b=len(features), t=3,
+        x_THW = rearrange(input_ids, "b (t h w) -> b t h w", b=len(features), t=6,
                           h=h, w=w)
         # ========================================= < Processing input_ids > END =========================================
     
 
-
         labels = x_THW.clone()
         x_THWC = factorize_token_ids(x_THW, config.num_factored_vocabs, config.factored_vocab_size)
 
-
-    
         # ===================================== < Masking Frames > BEGIN =====================================
 
         # As done in Copilot-4D paper, add random noise sampled with a random rate between 0% and `config.max_corrupt_rate`
         # < CR MIN > torch.rand returns value [0, 1)
         r = torch.rand(x_THWC.size(), device=device)
         u01 = torch.rand((), device=device)
-
-
-
         # =================================== < CR MIN > Token ID corruption BEGIN ===================================
         random_patches_mask = r < config.max_corrupt_rate * u01
 
@@ -548,28 +891,20 @@ def get_maskgit_collator(config: GenieConfig):
         # < CR MIN > Adding some noises on randomly sampled latent positions with random token ids                     
         x_THWC[random_patches_mask] = random_values[random_patches_mask]
         # ==================================== < CR MIN > Token ID corruption END ====================================
-
-        # < MIN > Masking every frame
-        first_masked_frame = 0
-
+        
+        
+        # < MIN > Masking from index 3 -> But masking on index 3 happens on train.py
+        first_masked_frame = 3
+        
+        '''
         mask = torch.zeros(1)
         c = 0
-        while mask.max() == 0:  # We could get unlucky and mask no tokens?
-            # per-minibatch, per-frame masking probability (could try variable masking rate from MUSE)
-            
-            # <CHECK> Hard-coded config.T to be 3, due to an issue in config.py not applying the updated value
-            # mask_prob_T = cosine_schedule(torch.rand(len(features), config.T - first_masked_frame, 1, 1)) // ORIGINAL
-            # <CR MIN> cosine_schedule returns cos(x) for the values in [0, 1]
-            # <CR MIN> torch.rand returns values in (0, 1) in the dimension given for its argument
-            
-            # < CHECK > Since CA requires less mask(high Q.var) after Spatio-temporal self-attentions
-            # mask_prob_T = cosine_schedule(torch.rand(len(features), 3 - first_masked_frame, 1, 1))
-            # NOT AN APPROPRIATE WAY TO APPLY COSINE SCHEDULING 
+        while mask.max() == 0:  
 
             mask_prob_T = 0.2       # started from 0.2 and tune it up (TO BE TUNED)
 
-
-            r = torch.rand_like(x_THW[:, first_masked_frame:], dtype=torch.float)
+            # Applying random mask only on the first frame among the masked ones
+            r = torch.rand_like(x_THW[:, first_masked_frame], dtype=torch.float)
             # <CR MIN> mask = [B T H W]
             mask = r < mask_prob_T
             c += 1
@@ -577,19 +912,19 @@ def get_maskgit_collator(config: GenieConfig):
         # < CR MIN > Happens when we get extremely unlucky and get no mask applied
         if c > 1:
             print(f"Generated mask {c} > 1 times.")
+        '''
 
         x_THW = unfactorize_token_ids(x_THWC, config.num_factored_vocabs, config.factored_vocab_size)
-        x_THW[:, first_masked_frame:][mask] = mask_token_id
+        # x_THW[:, first_masked_frame][mask] = mask_token_id
+        x_THW[:, (first_masked_frame + 1):, :, :] = mask_token_id
         # ===================================== < Masking Frames > END =====================================
         
         return {
             # < CHECK > Mask to be applied in train.py
-            "input_ids": rearrange(labels, "b t h w -> b (t h w)"),
+            "input_ids": rearrange(x_THW, "b t h w -> b (t h w)"),
             # "input_ids": rearrange(x_THW, "b t h w -> b (t h w)"),
-            
             "labels": rearrange(labels, "b t h w -> b (t h w)"),
-            #"states": states_seq,              # [B, T, 25], float32
-            "actions": actions,                # [B, T, 25], float32
+            "states": states,                # [B, T, 25], float32
         }
 
     return collate_fn

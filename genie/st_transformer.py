@@ -67,7 +67,7 @@ class STBlock(nn.Module):
         self.norm2 = nn.Identity() if qk_norm else nn.LayerNorm(d_model, eps=1e-05)
         self.mlp = Mlp(d_model=d_model, mlp_ratio=mlp_ratio, mlp_bias=mlp_bias, mlp_drop=mlp_drop)
         
-    def forward(self, x_TSC: Tensor) -> Tensor:
+    def forward(self, x_TNC: Tensor) -> Tensor:
 
         # <CR MIN> The axis that is multiplied to batch is intended to be fixed
         # e.g. for spatial attention, (B T) makes up a batch for spatial attention
@@ -75,16 +75,18 @@ class STBlock(nn.Module):
         # and the object of batch is named as dimensions 'other than' batch.
         # e.g. x_SC = [B, S, C], x_TC = [B, T, C] (B usually gets flattened with T or S to implement spatial or temporal attn)
 
+
         # Process attention spatially
-        T, S = x_TSC.size(1), x_TSC.size(2)
-        x_SC = rearrange(x_TSC, 'B T S C -> (B T) S C')
+        T, N = x_TNC.size(1), x_TNC.size(2)
+        x_NC = rearrange(x_TNC, 'B T N C -> (B T) N C')
+        # Residual
+        x_NC = x_NC + self.spatial_attn(self.norm1(x_NC))
+
         # <CR MIN> Since the sequence is spatial, causal is fault by default
         # x_SC = [B, N, C]
-        # Residual
-        x_SC = x_SC + self.spatial_attn(self.norm1(x_SC))
-
+        
         # Process attention temporally
-        x_TC = rearrange(x_SC, '(B T) S C -> (B S) T C', T=T)
+        x_TC = rearrange(x_NC, '(B T) N C -> (B N) T C', T=T)
         # <CR MIN> Since the sequence is temporal, causal should be set to True
         # causal applies temporal masking that the model can keep its focus on previous tokens
         # x_TC = [B, N, C]
@@ -94,8 +96,8 @@ class STBlock(nn.Module):
         # Apply the MLP
         # <CR MIN> Still, residual and MLP is to expand depth of the model
         x_TC = x_TC + self.mlp(self.norm2(x_TC))
-        x_TSC = rearrange(x_TC, '(B S) T C -> B T S C', S=S)
-        return x_TSC
+        x_TNC = rearrange(x_TC, '(B N) T C -> B T N C', N=N)
+        return x_TNC
 
 # ========================================== < Cross-attention Block for World Model > BEGIN ==========================================
 
@@ -200,33 +202,8 @@ class STTransformerDecoderWorldModel(nn.Module):
     ):
         super().__init__()
 
-        # <CR MIN> num_layers = 32 by default
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        # <TEST> Setting the number of self layer to be 4
-        # Cross attention 적용 해보느라고 모듈로 연산 들어가니깐 5
-        num_layers = 5
-
-
-
-
-
-
-
-
-
+        # <CR MIN> num_layers = 32 by default -> To apply unmasking training, num_layers got decreased to 8
+        num_layers = 8
 
         # <CR MIN> All the configurations are passed as command line arguments
         # < CHECK > Cross-attention is conducted every 3 layers, and ensures to take CABlock for the last layer
@@ -241,33 +218,13 @@ class STTransformerDecoderWorldModel(nn.Module):
             mlp_ratio=mlp_ratio,
             mlp_bias=mlp_bias,
             mlp_drop=mlp_drop,
-    
-        ) if (num_layers - 1 - i) % num_layers != 0     # DEBUGGING - 3=>num_layers (Applying CA only on the last layer)
-        else CABlock(
-            num_heads=num_heads,
-            d_model=d_model,
-            qkv_bias=qkv_bias,
-            proj_bias=proj_bias,
-            qk_norm=qk_norm,
-            use_mup=use_mup,
-            attn_drop=attn_drop,
-            mlp_ratio=mlp_ratio,
-            mlp_bias=mlp_bias,
-            mlp_drop=mlp_drop,
-        )
-        for i in range(num_layers)])
+        ) for i in range(num_layers)])
 
     # < CHECK > 
-    def forward(self, tgt, actions_TJC):
+    def forward(self, tgt):
         x = tgt
         for layer in self.layers:
-            if isinstance(layer, CABlock):
-                # DEBUGGING
-                # x = layer(x, actions_TJC)
-                continue
-            else:
-                x = layer(x)
-
+            x = layer(x)
         return x
 
 # ========================================== < Decoder for World Model > END ==========================================
